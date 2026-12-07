@@ -1,0 +1,12 @@
+# Enforce consistent line endings across Windows, macOS, and Linux
+* text=auto eol=lf
+
+# Windows batch launchers MUST use CRLF for cmd.exe + chcp 65001 compatibility
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary images
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary

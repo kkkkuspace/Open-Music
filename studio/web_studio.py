@@ -668,7 +668,7 @@ def build_app(cfg: dict) -> gr.Blocks:
         files = list_category_files(cat_label)
         folder = library_categories.get(cat_label, "")
         if not files:
-            return gr.update(choices=[], value=None), None, f"当前目录 `{folder}` 暂无音频文件。"
+            return gr.update(choices=[], value=None), None, f"当前分类 `{cat_label}` 暂无音频文件。"
         first_path = os.path.join(folder, files[0])
         return (
             gr.update(choices=files, value=files[0]),
@@ -797,7 +797,7 @@ def build_app(cfg: dict) -> gr.Blocks:
                         sing_status = gr.Markdown(
                             value=(
                                 f"💡 **准备就绪**：拖入任意歌曲点击「开始一键翻唱」即可自动完成分离 → RVC 变声 → 棚级母带混音。\n\n"
-                                f"- 当前配置文件：`{cfg_file}` · 已发现 **{len(model_choices)}** 个模型"
+                                f"- 当前配置：`{os.path.basename(cfg_file)}` · 已发现 **{len(model_choices)}** 个模型"
                                 + (f"\n- 已检测到上次翻唱缓存：`{init_session.get('prefix')}`，可直接调混响后点「⚡ 快速仅重混」。" if init_session else "")
                             ),
                             elem_classes=["status-card"],

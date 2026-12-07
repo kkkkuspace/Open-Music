@@ -1,5 +1,7 @@
 # Open-Music · 极短参考音 RVC 唱歌模型训练方法 & 本地一键翻唱工作台
 
+**简体中文** | [English](README_EN.md)
+
 > **Few-Shot RVC Singing Voice Training Pipeline & Local One-Click Cover Studio**
 >
 > 从 **1 段约 10 秒干净参考音频** 出发，结合 **零样本 TTS 说话语料扩充 + SVC 6 首歌唱歌语料扩充 + 防换气电音清洗与推理配方**，训练出唱歌自然、换气无金属电音的 RVC 歌声模型，并提供双击即开的本地可视化翻唱 / 变声 / 语音合成工作台。
@@ -7,6 +9,19 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](#环境要求与安装)
 [![Local Offline](https://img.shields.io/badge/Runtime-100%25%20Local%20Offline-orange.svg)](#快速上手)
+
+---
+
+## 工作台界面预览
+
+### 1. 一键翻唱 & 纯 CPU 快速重混
+![一键翻唱工作台](assets/studio_cover.png)
+
+### 2. 语音变声（上传音频 / 浏览器麦克风录音）
+![语音变声](assets/studio_speech.png)
+
+### 3. 文字合成语音（Fun-CosyVoice3-0.5B + CAM++ 声纹质检）
+![文字合成语音](assets/studio_tts.png)
 
 ---
 
@@ -53,10 +68,16 @@ flowchart TD
 
 ```text
 open_music/
-├── README.md                         # 项目总览与快速上手
+├── README.md                         # 中文总览与快速上手
+├── README_EN.md                      # 英文版 README
 ├── LICENSE                           # MIT 开源协议
 ├── .gitignore                        # 隐私与版权防护（屏蔽所有音视频、模型权重与本地配置）
+├── .gitattributes                    # 统一跨平台换行符（锁定 Windows .bat 为 CRLF）
 ├── config.example.yaml               # 配置文件模板（复制到 config.yaml 使用）
+├── assets/                           # 脱敏演示版工作台界面截图
+│   ├── studio_cover.png
+│   ├── studio_speech.png
+│   └── studio_tts.png
 ├── docs/
 │   ├── TRAINING_GUIDE.md             # 完整训练方法论与防换气电音指南
 │   └── COMPLIANCE.md                 # 声音权、音乐版权、AI 标识与第三方协议说明
