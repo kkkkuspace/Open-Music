@@ -51,6 +51,8 @@ temp/
 tmp/
 _work_*/
 _remix_*/
+_cache_stems/
+_sep_models/
 _last_session.json
 _last_error.log
 

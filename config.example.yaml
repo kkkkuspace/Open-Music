@@ -11,8 +11,10 @@ engines:
   applio_python: "C:/path/to/Applio/env/python.exe"
   ffmpeg: "C:/path/to/Applio/ffmpeg.exe"
 
-  # Local Demucs Python interpreter (can be the same as applio_python if demucs is installed there)
-  demucs_python: "C:/path/to/demucs_venv/Scripts/python.exe"
+  # Local separation Python interpreter (with `audio-separator` for 3-stem BS-RoFormer+Karaoke and/or `demucs`)
+  # Can be the same as applio_python if installed in the same environment
+  separator_python: "C:/path/to/sep_venv/Scripts/python.exe"
+  demucs_python: "C:/path/to/sep_venv/Scripts/python.exe"
   demucs_model: "htdemucs"
 
   # Optional: Local Fun-CosyVoice3-0.5B checkout & Python interpreter (for Tab 3 TTS & speech corpus synthesis)
@@ -24,13 +26,15 @@ engines:
 paths:
   # Directory containing your trained RVC .pth and .index files (subfolders are scanned automatically)
   models_dir: "./models"
-  # Output folders for the Web Studio and CLI tools
+  # Final output directories (out_songs_dir outputs strictly 1 finished `<song>.mp3` per song)
   out_songs_dir: "./outputs/songs"
   out_speech_dir: "./outputs/speech"
   out_tts_dir: "./outputs/tts"
+  # Isolated cache for intermediate stems (for fast remix & one-click cleanup) and separation model weights
+  cache_stems_dir: "./_cache_stems"
+  sep_models_dir: "./_sep_models"
   # Optional album folders shown in Tab 4 (Local Library Browser)
-  album_studio_dir: "./outputs/album/mix_studio"
-  album_dry_dir: "./outputs/album/mix_dry"
+  album_mix_dir: "./outputs/album/mix"
   album_acappella_dir: "./outputs/album/acappella"
   # Optional RVC log directory (keeps Applio's own logs folder clean)
   logs_dir: "./logs"
@@ -41,16 +45,17 @@ reference:
   # Exact verbatim transcript of the reference audio above (3-12 seconds clean speech)
   text: "在这里填写参考音频对应的逐字台词文本。"
 
-# Verified anti-breath-artifact default inference parameters
+# Verified anti-breath-artifact & 3-stem vocal layering defaults
 defaults:
   f0_method: "rmvpe"          # Recommended over fcpe for cleaner unvoiced singing breaths
   embedder_model: "contentvec"
   singing:
+    sep_mode: "roformer3"     # roformer3 (Lead+Backing+Inst) | roformer2 (2-stem RoFormer) | demucs (fast 2-stem)
+    backing_mode: "keep"      # keep (soft original harmonies) | remove (pure solo) | convert (RVC backing)
+    backing_db: -4.0          # Backing vocal offset in dB when backing_mode is keep/convert
     volume_envelope: 0.25
     protect: 0.33
     index_rate: 0.40
-    reverb_style: "ballad"    # ballad (1.20s) | upbeat (0.85s) | dry (0.0s)
-    reverb_wet: 0.19
   speech:
     volume_envelope: 0.30
     protect: 0.33

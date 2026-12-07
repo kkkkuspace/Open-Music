@@ -2,18 +2,20 @@
 """Open-Music — Local Visual Singing Cover, Speech VC & TTS Web Console.
 
 Reuses Applio's built-in Python + Gradio environment (supports Gradio 4, 5, and 6).
-All GPU workloads (Demucs, RVC inference, CosyVoice3 TTS) run inside clean one-shot
-subprocesses guarded by a GPU lock, keeping idle GPU VRAM at 0 MB.
+All GPU workloads (BS-RoFormer, Karaoke, Demucs, RVC, CosyVoice3) run inside clean
+one-shot subprocesses guarded by a GPU lock, keeping idle GPU VRAM at 0 MB.
 
-Usage:
-  <applio_python> studio/web_studio.py --inbrowser
-  <applio_python> studio/web_studio.py --config ./config.yaml --port 7865
+Output hygiene:
+  - Strictly ONE finished `<song>.mp3` per song in `outputs/songs/`
+  - All intermediate stems & session metadata are isolated in `_cache_stems/`
+    with a one-click Delete Process Files button right in the Web UI.
 """
 import argparse
 import datetime
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -48,10 +50,16 @@ MEDIA_EXTS = [
 ]
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".ogg")
 
-REVERB_STYLES = {
-    "抒情板式 1.20s（推荐 · 温暖自然）": ("ballad", 0.19, 1.20),
-    "节奏紧凑 0.85s（快歌/摇滚）": ("upbeat", 0.14, 0.85),
-    "纯干声无混响（Dry）": ("dry", 0.00, 0.00),
+SEP_MODES = {
+    "三轨分层 · BS-RoFormer + Karaoke（拆主唱+和声+背景音，防混杂推荐）": "roformer3",
+    "高清两轨 · BS-RoFormer（全人声+背景音，比 Demucs 更净）": "roformer2",
+    "快速两轨 · htdemucs（最快，适合纯独唱）": "demucs",
+}
+
+BACKING_MODES = {
+    "方案 A：保留原和声并柔和压低（推荐 · 副歌饱满不打架）": "keep",
+    "方案 B：完全去除和声（纯净独唱 · 仅主唱+背景音）": "remove",
+    "方案 C：和声也单独 RVC 变声后推远混入（全轨同声线）": "convert",
 }
 
 TTS_PRESETS = {
@@ -70,7 +78,6 @@ class _NullLock:
 
 
 def _audio_kwargs(**kwargs) -> dict:
-    """Compatibility helper across Gradio 4/5 and Gradio 6 Audio API."""
     if GRADIO_MAJOR >= 6:
         kwargs["buttons"] = ["download"]
     else:
@@ -84,7 +91,6 @@ def safe_stem(name: str, fallback: str = "audio") -> str:
 
 
 def discover_models(models_dir: str) -> Dict[str, dict]:
-    """Recursively discover RVC .pth + sibling .index models under models_dir."""
     entries: List[Tuple[int, str, dict]] = []
     if not models_dir or not os.path.isdir(models_dir):
         return {}
@@ -120,7 +126,6 @@ def discover_models(models_dir: str) -> Dict[str, dict]:
 
 
 def run_worker_streaming(cmd: List[str], use_gpu: bool = True):
-    """Run a child worker process, streaming live stdout/stderr lines and returning (done, log, json, rc)."""
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -186,8 +191,7 @@ def get_audio_meta(path: str) -> str:
     return (
         f"**当前文件**：`{os.path.basename(path)}`\n\n"
         f"- 大小：**{size_mb:.2f} MB**{dur_str}\n"
-        f"- 更新时间：{mtime}\n"
-        f"- 完整路径：`{path}`"
+        f"- 更新时间：{mtime}"
     )
 
 
@@ -244,17 +248,17 @@ def build_app(cfg: dict) -> gr.Blocks:
     out_songs = cfg["paths"]["out_songs_dir"]
     out_speech = cfg["paths"]["out_speech_dir"]
     out_tts = cfg["paths"]["out_tts_dir"]
-    last_session_json = os.path.join(out_songs, "_last_session.json")
+    cache_stems = cfg["paths"]["cache_stems_dir"]
+    last_session_json = os.path.join(cache_stems, "_last_session.json")
 
-    for d in (models_dir, out_songs, out_speech, out_tts):
+    for d in (models_dir, out_songs, out_speech, out_tts, cache_stems):
         os.makedirs(d, exist_ok=True)
 
     library_categories = {
-        "🎤 翻唱输出目录 (outputs/songs)": out_songs,
+        "🎤 翻唱成品目录 (outputs/songs)": out_songs,
         "🗣️ 语音变声输出 (outputs/speech)": out_speech,
         "✍️ 文字合成输出 (outputs/tts)": out_tts,
-        "🎵 专辑 · 棚级混响版 (outputs/album/mix_studio)": cfg["paths"]["album_studio_dir"],
-        "🎵 专辑 · 干声混音版 (outputs/album/mix_dry)": cfg["paths"]["album_dry_dir"],
+        "🎵 专辑 · 混音版 (outputs/album/mix)": cfg["paths"]["album_mix_dir"],
         "🎙️ 专辑 · 纯人声清唱 (outputs/album/acappella)": cfg["paths"]["album_acappella_dir"],
     }
 
@@ -275,6 +279,40 @@ def build_app(cfg: dict) -> gr.Blocks:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    def get_cache_stats() -> Tuple[int, float]:
+        count, total_bytes = 0, 0
+        if os.path.isdir(cache_stems):
+            for dp, _, fns in os.walk(cache_stems):
+                for fn in fns:
+                    try:
+                        total_bytes += os.path.getsize(os.path.join(dp, fn))
+                        count += 1
+                    except OSError:
+                        pass
+        return count, total_bytes / (1024 * 1024)
+
+    def handle_clear_stem_cache():
+        count, mb = get_cache_stats()
+        if os.path.isdir(cache_stems):
+            for entry in os.listdir(cache_stems):
+                p = os.path.join(cache_stems, entry)
+                try:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                except OSError:
+                    pass
+        if count == 0:
+            gr.Info("过程缓存目录已经是空的，无需清理。")
+            return "🧹 **过程缓存目录 `_cache_stems/` 已经是空的**（`outputs/songs/` 中的成品 MP3 完好保留）。", {}
+        gr.Info(f"已清理 {count} 个过程文件，释放 {mb:.1f} MB 空间！")
+        return (
+            f"🗑️ **已清理全部歌曲过程文件**：删除 `{count}` 个缓存文件，释放 **`{mb:.1f} MB`** 磁盘空间。\n\n"
+            f"- `outputs/songs/` 中的所有最终成品 `.mp3` 均未受任何影响。",
+            {},
+        )
 
     def list_category_files(cat_label: str) -> List[str]:
         folder = library_categories.get(cat_label, "")
@@ -301,14 +339,10 @@ def build_app(cfg: dict) -> gr.Blocks:
             gr.update(choices=choices, value=val),
         )
 
-    def on_style_change(style_label: str):
-        _, default_wet, _ = REVERB_STYLES.get(style_label, ("ballad", 0.19, 1.20))
-        return gr.update(value=default_wet)
-
     def handle_sing_cover(
         song_file, vocals_file, inst_file,
-        model_label, pitch, style_label, reverb_wet, inst_db,
-        f0_method, volume_envelope, protect, index_rate, enable_deess,
+        model_label, sep_mode_label, dereverb, backing_mode_label, backing_db,
+        pitch, inst_db, f0_method, volume_envelope, protect, index_rate, enable_deess,
         remix_state,
     ):
         models = discover_models(models_dir)
@@ -318,7 +352,8 @@ def build_app(cfg: dict) -> gr.Blocks:
             raise gr.Error("请先拖入原曲音频/视频，或在折叠面板中传入分离好的干声。")
 
         minfo = models[model_label]
-        style_key, _, _ = REVERB_STYLES.get(style_label, ("ballad", 0.19, 1.20))
+        sep_mode = SEP_MODES.get(sep_mode_label, "roformer3")
+        backing_mode = BACKING_MODES.get(backing_mode_label, "keep")
         src_path = vocals_file if vocals_file else song_file
         stem_name = safe_stem(os.path.splitext(os.path.basename(src_path))[0], "song")
 
@@ -326,20 +361,23 @@ def build_app(cfg: dict) -> gr.Blocks:
             applio_py, SING_SCRIPT,
             "--config", cfg_file,
             "--outdir", out_songs,
+            "--cache-dir", cache_stems,
             "--model-pth", minfo["pth"],
             "--model-index", minfo["index"],
-            "--model-tag", minfo["tag"],
             "--stem-name", stem_name,
+            "--sep-mode", sep_mode,
+            "--backing-mode", backing_mode,
+            "--backing-db", f"{float(backing_db):.1f}",
             "--pitch", str(int(pitch)),
             "--f0-method", f0_method,
             "--index-rate", f"{float(index_rate):.2f}",
             "--protect", f"{float(protect):.2f}",
             "--volume-envelope", f"{float(volume_envelope):.2f}",
-            "--style", style_key,
-            "--reverb-wet", f"{float(reverb_wet):.3f}",
             "--inst-db", f"{float(inst_db):.2f}",
             "--keep-stems",
         ]
+        if dereverb:
+            cmd.append("--dereverb")
         if not enable_deess:
             cmd.append("--no-deess")
         if vocals_file:
@@ -350,8 +388,8 @@ def build_app(cfg: dict) -> gr.Blocks:
             cmd.append(song_file)
 
         yield (
-            gr.skip(), gr.skip(), gr.skip(),
-            f"⏳ **正在启动任务**：`{os.path.basename(src_path)}`\n\n模型：`{minfo['filename']}` · 变调 `{int(pitch):+d}` · 算法 `{f0_method}`",
+            gr.skip(),
+            f"⏳ **正在启动任务**：`{os.path.basename(src_path)}`\n\n模型：`{minfo['filename']}` · 分离：`{sep_mode}` · 和声策略：`{backing_mode}` · 变调 `{int(pitch):+d}`",
             "正在排队获取显卡资源...",
             remix_state,
         )
@@ -359,23 +397,29 @@ def build_app(cfg: dict) -> gr.Blocks:
         last_log = ""
         result_data = None
         rc = -1
-        stage_msg = f"⏳ **[1/4] 正在分离人声与伴奏（Demucs）**：`{stem_name}`..."
+        stage_msg = f"⏳ **[1/4] 正在进行人声分层分离（`{sep_mode}`）**：`{stem_name}`..."
         for done, log_txt, payload, code in run_worker_streaming(cmd, use_gpu=True):
             last_log = log_txt
             if not done:
                 if "[4/4]" in log_txt:
-                    stage_msg = f"⏳ **[4/4] 正在母带混音与生成棚级轻混响（约 15~25 秒）**：`{stem_name}`..."
+                    stage_msg = f"⏳ **[4/4] 正在导出唯一成品 `{stem_name}.mp3`**..."
                 elif "[3/4]" in log_txt:
                     stage_msg = f"⏳ **[3/4] 正在执行 RVC 推理（约 20~45 秒，请勿刷新页面）**：`{stem_name}`（`{minfo['tag']}`）..."
                 elif "[2/4]" in log_txt:
-                    stage_msg = f"⏳ **[2/4] 正在预处理人声干声（75Hz 高通 + 温柔门限）**：`{stem_name}`..."
-                yield (gr.skip(), gr.skip(), gr.skip(), stage_msg, log_txt, remix_state)
+                    stage_msg = f"⏳ **[2/4] 正在预处理主唱干声（75Hz 高通 + 温柔门限）**：`{stem_name}`..."
+                elif "Stage 2.5" in log_txt:
+                    stage_msg = f"⏳ **[1/4 · 阶段 2.5] 正在去除主唱原混响 (De-Reverb)**：`{stem_name}`..."
+                elif "Stage 2" in log_txt:
+                    stage_msg = f"⏳ **[1/4 · 阶段 2] 正在拆分主唱与和声伴唱 (Mel-Band RoFormer Karaoke)**：`{stem_name}`..."
+                elif "Stage 1" in log_txt:
+                    stage_msg = f"⏳ **[1/4 · 阶段 1] 正在分离全人声与背景音 (BS-RoFormer)**：`{stem_name}`..."
+                yield (gr.skip(), stage_msg, log_txt, remix_state)
             else:
                 result_data = payload
                 rc = code
 
         if rc != 0 or not result_data:
-            err_log_path = os.path.join(out_songs, "_last_error.log")
+            err_log_path = os.path.join(cache_stems, "_last_error.log")
             try:
                 with open(err_log_path, "w", encoding="utf-8") as ef:
                     ef.write(last_log)
@@ -387,62 +431,83 @@ def build_app(cfg: dict) -> gr.Blocks:
             )
             gr.Warning(f"一键翻唱处理失败（退出码 {rc}），请查看右侧运行日志。")
             yield (
-                gr.skip(), gr.skip(), gr.skip(),
-                f"❌ **一键翻唱未能完成（退出码 `{rc}`）**{oom_hint}\n\n- 详细报错见下方运行日志（已保存至 `{err_log_path}`）。",
+                gr.skip(),
+                f"❌ **一键翻唱未能完成（退出码 `{rc}`）**{oom_hint}\n\n- 详细报错见下方运行日志。",
                 last_log,
                 remix_state,
             )
             return
 
-        studio_mp3 = result_data.get("studio_mix_mp3") or None
-        dry_mp3 = result_data.get("dry_mix_mp3") or None
-        acc_mp3 = result_data.get("acappella_mp3") or None
-
+        final_mp3 = result_data.get("final_mp3") or result_data.get("mix_mp3") or None
         new_state = {
             "vc_wav": result_data.get("vc_wav", ""),
             "inst_wav": result_data.get("inst_wav", ""),
-            "prefix": result_data.get("prefix", stem_name),
+            "backing_wav": result_data.get("backing_wav", ""),
+            "backing_vc_wav": result_data.get("backing_vc_wav", ""),
+            "song_name": result_data.get("song_name", stem_name),
             "model_name": result_data.get("model_name", minfo["filename"]),
         }
         save_last_session(new_state)
 
+        bk_desc = (
+            f"三轨已分离（`{result_data.get('backing_mode')}` @ `{float(backing_db):+.1f} dB`）"
+            if new_state["backing_wav"] else "两轨模式"
+        )
         summary = (
             f"✅ **一键翻唱完成！耗时 `{result_data.get('elapsed_s', 0):.1f}s`**\n\n"
-            f"- 曲目：`{new_state['prefix']}` · 模型：`{new_state['model_name']}`\n"
-            f"- 变调：`{int(pitch):+d}` 半音 · 混响：`{style_key}`（wet=`{result_data.get('reverb_wet', 0):.2f}`, RT60=`{result_data.get('reverb_rt60', 0):.2f}s`）· 伴奏微调：`{float(inst_db):+.1f} dB`\n"
-            f"- 提示：修改左侧混响或伴奏音量后，点击 **⚡ 快速仅重混** 可直接纯 CPU 出新版。"
+            f"- 唯一成品：`outputs/songs/{new_state['song_name']}.mp3`\n"
+            f"- 模型：`{new_state['model_name']}` · 分离：`{sep_mode}`{' + De-Reverb' if dereverb else ''} · 和声：{bk_desc}\n"
+            f"- 变调：`{int(pitch):+d}` 半音 · 伴奏微调：`{float(inst_db):+.1f} dB`\n"
+            f"- 提示：修改左侧和声策略或伴奏音量后点 **⚡ 快速仅重混** 可原地更新成品；不需要重混时可点 **🗑️ 一键删除所有过程文件**。"
         )
-        yield (studio_mp3, dry_mp3, acc_mp3, summary, last_log, new_state)
+        yield (final_mp3, summary, last_log, new_state)
 
-    def handle_fast_remix(style_label, reverb_wet, inst_db, enable_deess, remix_state):
+    def handle_fast_remix(backing_mode_label, backing_db, inst_db, enable_deess, remix_state):
         state = remix_state if (isinstance(remix_state, dict) and remix_state.get("vc_wav")) else load_last_session()
         vc_wav = state.get("vc_wav", "")
         inst_wav = state.get("inst_wav", "")
-        prefix = state.get("prefix", "remix")
+        backing_wav = state.get("backing_wav", "")
+        backing_vc_wav = state.get("backing_vc_wav", "")
+        song_name = state.get("song_name") or state.get("prefix") or "remix"
         if not vc_wav or not os.path.isfile(vc_wav):
             raise gr.Error("还没有可重混的干声缓存，请先完成一次「🚀 开始一键翻唱」。")
 
-        style_key, _, _ = REVERB_STYLES.get(style_label, ("ballad", 0.19, 1.20))
+        backing_mode = BACKING_MODES.get(backing_mode_label, "keep")
+        note = ""
+        chosen_bk = ""
+        if backing_mode == "convert":
+            if backing_vc_wav and os.path.isfile(backing_vc_wav):
+                chosen_bk = backing_vc_wav
+            elif backing_wav and os.path.isfile(backing_wav):
+                chosen_bk = backing_wav
+                backing_mode = "keep"
+                note = "\n- ⚠️ 上次未选择方案 C 生成变声和声，已自动回退为方案 A（原和声）。"
+        elif backing_mode == "keep" and backing_wav and os.path.isfile(backing_wav):
+            chosen_bk = backing_wav
+
         cmd = [
             applio_py, SING_SCRIPT,
             "--config", cfg_file,
             "--remix-only",
             "--vc-wav", vc_wav,
             "--outdir", out_songs,
-            "--stem-name", prefix,
-            "--style", style_key,
-            "--reverb-wet", f"{float(reverb_wet):.3f}",
+            "--cache-dir", cache_stems,
+            "--stem-name", song_name,
             "--inst-db", f"{float(inst_db):.2f}",
+            "--backing-mode", backing_mode,
+            "--backing-db", f"{float(backing_db):.1f}",
         ]
         if inst_wav and os.path.isfile(inst_wav):
             cmd += ["--inst", inst_wav]
+        if chosen_bk:
+            cmd += ["--backing-wav", chosen_bk]
         if not enable_deess:
             cmd.append("--no-deess")
 
         yield (
-            gr.skip(), gr.skip(), gr.skip(),
-            "⚡ **正在快速仅重混**（纯 CPU 母带，不重跑分离与 RVC，不占显存）...",
-            "正在应用新混响与伴奏平衡...",
+            gr.skip(),
+            f"⚡ **正在快速仅重混 `{song_name}.mp3`**（纯 CPU，和声模式：`{backing_mode}`）...",
+            "正在应用新和声比例与伴奏平衡...",
             state,
         )
 
@@ -457,20 +522,18 @@ def build_app(cfg: dict) -> gr.Blocks:
 
         if rc != 0 or not result_data:
             gr.Warning(f"快速重混失败（退出码 {rc}），请查看右侧运行日志。")
-            yield (gr.skip(), gr.skip(), gr.skip(), f"❌ **快速重混失败（退出码 `{rc}`）**，请查看下方日志。", last_log, state)
+            yield (gr.skip(), f"❌ **快速重混失败（退出码 `{rc}`）**，请查看下方日志。", last_log, state)
             return
 
+        bk_summary = (
+            f"`{result_data.get('backing_mode')}`"
+            + (f" @ `{float(backing_db):+.1f} dB`" if result_data.get("backing_used") else "（已完全静音去除）")
+        )
         summary = (
-            f"⚡ **快速重混完成！耗时 `{result_data.get('elapsed_s', 0):.1f}s`**\n\n"
-            f"- 曲目：`{prefix}`\n"
-            f"- 混响：`{style_key}`（wet=`{result_data.get('reverb_wet', 0):.2f}`, RT60=`{result_data.get('reverb_rt60', 0):.2f}s`）· 伴奏微调：`{float(inst_db):+.1f} dB`"
+            f"⚡ **快速重混完成！耗时 `{result_data.get('elapsed_s', 0):.1f}s`**（已原地更新 `outputs/songs/{song_name}.mp3`）\n\n"
+            f"- 和声：{bk_summary} · 伴奏微调：`{float(inst_db):+.1f} dB`{note}"
         )
-        yield (
-            result_data.get("studio_mix_mp3") or None,
-            result_data.get("dry_mix_mp3") or None,
-            result_data.get("acappella_mp3") or None,
-            summary, last_log, state,
-        )
+        yield (result_data.get("final_mp3") or result_data.get("mix_mp3") or None, summary, last_log, state)
 
     def handle_speech_vc(speech_audio, model_label, pitch, f0_method, volume_envelope, protect, index_rate):
         if not speech_audio or not os.path.isfile(speech_audio):
@@ -533,8 +596,7 @@ def build_app(cfg: dict) -> gr.Blocks:
             pass
         summary = (
             f"✅ **语音变声完成！耗时 `{result_data.get('elapsed_s', 0):.1f}s`**{dur_txt}\n\n"
-            f"- 模型：`{result_data.get('model_name')}` · 变调：`{int(pitch):+d}` 半音 · 算法：`{f0_method}`\n"
-            f"- 已保存至：`{out_speech}`"
+            f"- 模型：`{result_data.get('model_name')}` · 变调：`{int(pitch):+d}` 半音 · 算法：`{f0_method}`"
         )
         yield (out_mp3, out_wav, summary, last_log)
 
@@ -659,17 +721,15 @@ def build_app(cfg: dict) -> gr.Blocks:
             f"- **CAM++ 声纹相似度**：`{sim:.4f}`（{sim_badge}）\n"
             f"- **时长 / 语速**：`{tts_res.get('duration_s', 0):.2f}s` · `{tts_res.get('chars_per_sec', 0):.2f} 字/秒` · 分段数 `{tts_res.get('chunks', 1)}`\n"
             f"- **音质体检**：峰值 `{tts_res.get('peak_db', 0):.1f} dBFS` · 削波 `{tts_res.get('clipped', 0)}` · 尾音 `{tail_db:.1f} dB`（{tail_badge}）\n"
-            f"- **本次 Seed**：`{tts_res.get('seed')}` · 语速倍率 `{tts_res.get('speed', 1.0):.2f}x`{rvc_note}\n"
-            f"- 已保存至：`{tts_res.get('out_wav')}`"
+            f"- **本次 Seed**：`{tts_res.get('seed')}` · 语速倍率 `{tts_res.get('speed', 1.0):.2f}x`{rvc_note}"
         )
         yield (tts_res["out_wav"], rvc_out_audio, summary, last_log)
 
     def handle_library_category(cat_label: str):
         files = list_category_files(cat_label)
-        folder = library_categories.get(cat_label, "")
         if not files:
             return gr.update(choices=[], value=None), None, f"当前分类 `{cat_label}` 暂无音频文件。"
-        first_path = os.path.join(folder, files[0])
+        first_path = os.path.join(library_categories[cat_label], files[0])
         return (
             gr.update(choices=files, value=files[0]),
             first_path,
@@ -682,7 +742,7 @@ def build_app(cfg: dict) -> gr.Blocks:
             return None, "请选择一个音频文件。"
         full = os.path.join(folder, filename)
         if not os.path.isfile(full):
-            return None, f"文件不存在：`{full}`"
+            return None, f"文件不存在：`{os.path.basename(full)}`"
         files = list_category_files(cat_label)
         idx_str = f"（第 {files.index(filename) + 1} / {len(files)} 首）" if filename in files else ""
         return full, f"{idx_str}\n\n" + get_audio_meta(full)
@@ -703,16 +763,16 @@ def build_app(cfg: dict) -> gr.Blocks:
     models = discover_models(models_dir)
     model_choices = list(models.keys())
     default_model = model_choices[0] if model_choices else None
-    default_style = list(REVERB_STYLES.keys())[0]
     default_cat = list(library_categories.keys())[0]
     init_files = list_category_files(default_cat)
     init_file_val = init_files[0] if init_files else None
     init_audio_path = os.path.join(library_categories[default_cat], init_file_val) if init_file_val else None
     init_meta = (
         f"共找到 **{len(init_files)}** 个音频文件。\n\n" + get_audio_meta(init_audio_path)
-        if init_audio_path else "当前目录暂无音频文件，完成一次翻唱或放入专辑音频后点刷新即可试听。"
+        if init_audio_path else "当前目录暂无音频文件，完成一次翻唱后点刷新即可试听。"
     )
     init_session = load_last_session()
+    init_cache_cnt, init_cache_mb = get_cache_stats()
 
     blocks_kwargs = {"title": "Open-Music Studio · 本地离线翻唱与语音工作台"}
     if GRADIO_MAJOR < 6:
@@ -726,12 +786,12 @@ def build_app(cfg: dict) -> gr.Blocks:
             """
             <div class="om-banner">
               <h1>🎙️ Open-Music Studio · 本地离线翻唱 &amp; 语音工作台</h1>
-              <p>一站式本地调度 <b>Demucs</b> / <b>Applio RVC</b> / <b>Fun-CosyVoice3-0.5B</b>，完全离线运行；请仅使用本人或已获明确授权的声音素材，公开发布时请依规标注 AI 生成内容。</p>
+              <p>一站式本地调度 <b>BS-RoFormer + Karaoke 三轨分层</b> / <b>Applio RVC</b> / <b>Fun-CosyVoice3-0.5B</b>，完全离线运行；请仅使用本人或已获明确授权的声音素材，公开发布时请依规标注 AI 生成内容。</p>
               <div>
-                <span class="om-pill">防换气电音默认: RMVPE · ve=0.25 · protect=0.33</span>
-                <span class="om-pill">Abbey Road 换气避让棚级混响</span>
-                <span class="om-pill">8GB 显存安全滑窗 + OOM 自动重试</span>
-                <span class="om-pill">子进程显存隔离 · 0 MB 常驻显存</span>
+                <span class="om-pill">三轨分层: 主唱 + 和声伴唱 + 纯背景音</span>
+                <span class="om-pill">防换气电音: RMVPE · ve=0.25 · protect=0.33</span>
+                <span class="om-pill">每首严格单成品输出 + 一键清理过程文件</span>
+                <span class="om-pill">8GB 显存安全滑窗 · 0 MB 常驻显存</span>
               </div>
             </div>
             """
@@ -747,8 +807,8 @@ def build_app(cfg: dict) -> gr.Blocks:
                             file_types=MEDIA_EXTS,
                             type="filepath",
                         )
-                        with gr.Accordion("已有分离好的干声 + 伴奏？（可选，跳过 Demucs 分离）", open=False):
-                            vocals_file = gr.File(label="纯人声干声 (vocals.wav)", file_types=list(AUDIO_EXTS), type="filepath")
+                        with gr.Accordion("已有分离好的干声 + 伴奏？（可选，跳过自动分离）", open=False):
+                            vocals_file = gr.File(label="纯主唱干声 (vocals.wav)", file_types=list(AUDIO_EXTS), type="filepath")
                             inst_file = gr.File(label="纯伴奏 (no_vocals.wav)", file_types=list(AUDIO_EXTS), type="filepath")
 
                         with gr.Row():
@@ -759,6 +819,29 @@ def build_app(cfg: dict) -> gr.Blocks:
                                 scale=4,
                             )
                             btn_refresh_models = gr.Button("🔄 刷新模型", size="sm", scale=1)
+
+                        sing_sep_mode = gr.Dropdown(
+                            choices=list(SEP_MODES.keys()),
+                            value=list(SEP_MODES.keys())[0],
+                            label="🎛️ 人声分层引擎（解决副歌和声混杂）",
+                            info="三轨分层会把歌曲拆成「主唱 + 和声伴唱 + 纯背景音」，仅把纯净主唱送入 RVC。",
+                        )
+                        sing_backing_mode = gr.Radio(
+                            choices=list(BACKING_MODES.keys()),
+                            value=list(BACKING_MODES.keys())[0],
+                            label="和声（人声伴奏）处理策略（支持在「⚡ 快速仅重混」中秒切）",
+                        )
+                        with gr.Row():
+                            sing_backing_db = gr.Slider(
+                                minimum=-12.0, maximum=2.0, value=cfg["defaults"]["singing"]["backing_db"], step=0.5,
+                                label="和声音量微调 (dB)",
+                                info="方案 A/C 生效；-4 dB 柔和退后不抢主唱",
+                            )
+                            sing_dereverb = gr.Checkbox(
+                                value=False,
+                                label="✨ 主唱入模前去原唱混响 (De-Reverb)",
+                                info="适合原曲混响重 / 现场版歌曲",
+                            )
 
                         sing_pitch = gr.Slider(
                             minimum=-12, maximum=12, value=0, step=1,
@@ -771,14 +854,7 @@ def build_app(cfg: dict) -> gr.Blocks:
                             p_btn_p5 = gr.Button("升调 +5", size="sm")
                             p_btn_p12 = gr.Button("升八度 +12", size="sm")
 
-                        sing_style = gr.Radio(
-                            choices=list(REVERB_STYLES.keys()),
-                            value=default_style,
-                            label="棚级混响风格（含换气避让，不会放大呼吸声）",
-                        )
-                        with gr.Row():
-                            sing_wet = gr.Slider(0.0, 0.35, value=cfg["defaults"]["singing"]["reverb_wet"], step=0.01, label="混响湿度 (Wet)")
-                            sing_inst_db = gr.Slider(-6.0, 6.0, value=0.0, step=0.5, label="伴奏音量微调 (dB)")
+                        sing_inst_db = gr.Slider(-6.0, 6.0, value=0.0, step=0.5, label="伴奏音量微调 (dB)")
 
                         with gr.Accordion("高级防换气电音参数（默认已设为实测推荐值）", open=False):
                             with gr.Row():
@@ -796,39 +872,41 @@ def build_app(cfg: dict) -> gr.Blocks:
                     with gr.Column(scale=6):
                         sing_status = gr.Markdown(
                             value=(
-                                f"💡 **准备就绪**：拖入任意歌曲点击「开始一键翻唱」即可自动完成分离 → RVC 变声 → 棚级母带混音。\n\n"
+                                f"💡 **准备就绪**：每首歌在 `outputs/songs/` 中**仅输出一条最终成品 `<歌名>.mp3`**，所有中间分轨自动隔离在 `_cache_stems/`。\n\n"
                                 f"- 当前配置：`{os.path.basename(cfg_file)}` · 已发现 **{len(model_choices)}** 个模型"
-                                + (f"\n- 已检测到上次翻唱缓存：`{init_session.get('prefix')}`，可直接调混响后点「⚡ 快速仅重混」。" if init_session else "")
+                                + (f"\n- 已检测到上次缓存：`{init_session.get('song_name')}`，可直接切换和声策略后点「⚡ 快速仅重混」。" if init_session else "")
+                                + (f"\n- 当前过程缓存：`{init_cache_cnt}` 个文件（`{init_cache_mb:.1f} MB`），可随时点下方一键删除释放空间。" if init_cache_cnt > 0 else "")
                             ),
                             elem_classes=["status-card"],
                         )
-                        out_studio = gr.Audio(**_audio_kwargs(label="🎧 录音棚轻混响版（推荐试听）", type="filepath"))
-                        out_dry = gr.Audio(**_audio_kwargs(label="🎵 干声直混版（无混响）", type="filepath"))
-                        out_acc = gr.Audio(**_audio_kwargs(label="🎙️ 纯人声清唱版（检查换气与音色）", type="filepath"))
-                        btn_open_songs = gr.Button("📂 打开翻唱输出文件夹", size="sm")
-                        sing_log = gr.Textbox(label="运行日志", lines=6, max_lines=12, interactive=False)
+                        out_mix = gr.Audio(**_audio_kwargs(label="🎧 最终成品 (<歌名>.mp3)", type="filepath"))
+                        with gr.Row():
+                            btn_open_songs = gr.Button("📂 打开翻唱成品文件夹", size="sm")
+                            btn_clear_cache = gr.Button("🗑️ 一键删除所有过程文件 (_cache_stems)", variant="stop", size="sm")
+                        sing_log = gr.Textbox(label="运行日志", lines=10, max_lines=16, interactive=False)
 
                 p_btn_m3.click(lambda: -3, outputs=sing_pitch)
                 p_btn_0.click(lambda: 0, outputs=sing_pitch)
                 p_btn_p5.click(lambda: 5, outputs=sing_pitch)
                 p_btn_p12.click(lambda: 12, outputs=sing_pitch)
-                sing_style.change(on_style_change, inputs=sing_style, outputs=sing_wet)
                 btn_open_songs.click(lambda: open_folder_native(out_songs))
+                btn_clear_cache.click(fn=handle_clear_stem_cache, outputs=[sing_status, remix_state])
 
                 btn_sing.click(
                     fn=handle_sing_cover,
                     inputs=[
                         song_file, vocals_file, inst_file,
-                        sing_model, sing_pitch, sing_style, sing_wet, sing_inst_db,
+                        sing_model, sing_sep_mode, sing_dereverb, sing_backing_mode, sing_backing_db,
+                        sing_pitch, sing_inst_db,
                         sing_f0, sing_ve, sing_protect, sing_idx, sing_deess,
                         remix_state,
                     ],
-                    outputs=[out_studio, out_dry, out_acc, sing_status, sing_log, remix_state],
+                    outputs=[out_mix, sing_status, sing_log, remix_state],
                 )
                 btn_remix.click(
                     fn=handle_fast_remix,
-                    inputs=[sing_style, sing_wet, sing_inst_db, sing_deess, remix_state],
-                    outputs=[out_studio, out_dry, out_acc, sing_status, sing_log, remix_state],
+                    inputs=[sing_backing_mode, sing_backing_db, sing_inst_db, sing_deess, remix_state],
+                    outputs=[out_mix, sing_status, sing_log, remix_state],
                 )
 
             # TAB 2: SPEECH VOICE CONVERSION
@@ -1020,15 +1098,14 @@ def main():
         cfg["paths"]["out_songs_dir"],
         cfg["paths"]["out_speech_dir"],
         cfg["paths"]["out_tts_dir"],
-        cfg["paths"]["album_studio_dir"],
-        cfg["paths"]["album_dry_dir"],
+        cfg["paths"]["album_mix_dir"],
         cfg["paths"]["album_acappella_dir"],
         os.path.dirname(cfg["reference"]["audio"]) if cfg["reference"]["audio"] else REPO_ROOT,
     })
 
     print("=" * 64, flush=True)
     print("  Open-Music Studio - Local Visual Web Console", flush=True)
-    print(f"  Config: {cfg['config_file']}", flush=True)
+    print(f"  Config: {os.path.basename(cfg['config_file'])}", flush=True)
     print(f"  URL:    {url}", flush=True)
     print(f"  Models: {len(discover_models(cfg['paths']['models_dir']))} discovered", flush=True)
     print("=" * 64, flush=True)

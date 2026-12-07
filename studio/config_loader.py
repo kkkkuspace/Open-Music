@@ -128,6 +128,8 @@ def load_config(explicit_path: str = "") -> Dict[str, Any]:
 
     demucs_py = str(engines.get("demucs_python") or "").strip()
     demucs_py = os.path.normpath(demucs_py) if demucs_py else applio_py
+    sep_py = str(engines.get("separator_python") or "").strip()
+    sep_py = os.path.normpath(sep_py) if sep_py else demucs_py
 
     cosy_dir = str(engines.get("cosyvoice_dir") or "").strip()
     cosy_py = str(engines.get("cosyvoice_python") or "").strip()
@@ -142,6 +144,7 @@ def load_config(explicit_path: str = "") -> Dict[str, Any]:
             "applio_dir": applio_dir,
             "applio_python": applio_py,
             "ffmpeg": ffmpeg_bin,
+            "separator_python": sep_py,
             "demucs_python": demucs_py,
             "demucs_model": str(engines.get("demucs_model") or "htdemucs"),
             "cosyvoice_dir": os.path.normpath(cosy_dir) if cosy_dir else "",
@@ -153,8 +156,9 @@ def load_config(explicit_path: str = "") -> Dict[str, Any]:
             "out_songs_dir": resolve_repo_path(paths.get("out_songs_dir") or "./outputs/songs"),
             "out_speech_dir": resolve_repo_path(paths.get("out_speech_dir") or "./outputs/speech"),
             "out_tts_dir": resolve_repo_path(paths.get("out_tts_dir") or "./outputs/tts"),
-            "album_studio_dir": resolve_repo_path(paths.get("album_studio_dir") or "./outputs/album/mix_studio"),
-            "album_dry_dir": resolve_repo_path(paths.get("album_dry_dir") or "./outputs/album/mix_dry"),
+            "cache_stems_dir": resolve_repo_path(paths.get("cache_stems_dir") or "./_cache_stems"),
+            "sep_models_dir": resolve_repo_path(paths.get("sep_models_dir") or "./_sep_models"),
+            "album_mix_dir": resolve_repo_path(paths.get("album_mix_dir") or paths.get("album_dry_dir") or "./outputs/album/mix"),
             "album_acappella_dir": resolve_repo_path(paths.get("album_acappella_dir") or "./outputs/album/acappella"),
             "logs_dir": resolve_repo_path(paths.get("logs_dir") or "./logs"),
         },
@@ -166,11 +170,12 @@ def load_config(explicit_path: str = "") -> Dict[str, Any]:
             "f0_method": str(defaults.get("f0_method") or "rmvpe"),
             "embedder_model": str(defaults.get("embedder_model") or "contentvec"),
             "singing": {
+                "sep_mode": str(singing_def.get("sep_mode") or "roformer3"),
+                "backing_mode": str(singing_def.get("backing_mode") or "keep"),
+                "backing_db": float(singing_def.get("backing_db", -4.0)),
                 "volume_envelope": float(singing_def.get("volume_envelope", 0.25)),
                 "protect": float(singing_def.get("protect", 0.33)),
                 "index_rate": float(singing_def.get("index_rate", 0.40)),
-                "reverb_style": str(singing_def.get("reverb_style") or "ballad"),
-                "reverb_wet": float(singing_def.get("reverb_wet", 0.19)),
             },
             "speech": {
                 "volume_envelope": float(speech_def.get("volume_envelope", 0.30)),

@@ -93,15 +93,19 @@ python scripts/02_prepare_dataset.py --speech-dir ./work/speech_raw --sing-dir .
 
 ---
 
-## 阶段 E：推理与录音棚级母带混音配方
+## 阶段 E：三轨人声分层与纯净混音配方
 
-本仓库 [studio/sing_song.py](../studio/sing_song.py) 与 [studio/web_studio.py](../studio/web_studio.py) 内置了以下实测配方：
+本仓库 [studio/separate_stems.py](../studio/separate_stems.py)、[studio/sing_song.py](../studio/sing_song.py) 与 [studio/web_studio.py](../studio/web_studio.py) 内置了以下实测配方：
 
-1. **人声分离防削波**：原曲先做 `-1.5 dB` 预衰减再送入 `htdemucs`，避免响度极高的母带原曲分离时削波。
-2. **入模前温柔预处理**：`highpass=f=75,agate=threshold=0.0063:ratio=2.5:attack=15:release=250`（保留自然换气）。
-3. **8 GB 显存安全滑窗**：在 8 GB 显卡上自动使用 `x_pad=1, x_query=4, x_center=20, x_max=22` 替代默认的 41 秒大窗，峰值显存几乎减半且音质零损失；如后台同时开其他 AI 工具触发 OOM，还会自动清显存降窗至 14 秒重试。
-4. **齿音柔化 + 响度规范**：在 `3.5 kHz (-1.0 dB)`、`5.5 kHz (-1.8 dB)`、`8.0 kHz (-1.2 dB)` 做轻微柔化，随后 `loudnorm(I=-16, TP=-1.5, LRA=11)`。
-5. **Abbey Road 换气避让板式轻混响**：
-   - 混响湿声经过 `420 Hz ~ 5400 Hz` 带通滤波，不轰低频也不放大刺耳齿音；
-   - **换气自动避让发送（Breath-Ducked Send）**：对 `-34 ~ -24 dBFS` 之间的轻气声/换气段自动把混响发送量压低到 `15%`，彻底避免混响把换气声放大成杂音；
-   - 抒情歌默认 `RT60=1.20s, wet=0.19`，节奏快歌默认 `RT60=0.85s, wet=0.14`，并支持在网页端 **不重跑 Demucs 与 RVC 的纯 CPU 快速仅重混**。
+1. **三轨级联人声分层（解决副歌和声混杂/跳频问题）**：
+   - RVC 属于单音高（Monophonic F0）模型，普通两轨分离把“主唱 + 和声/垫音”打包在一起容易导致副歌打架、重影或跑调；
+   - **第 1 级（`BS-RoFormer ep317`）**：先将原曲高保真拆分为 `全人声` + `纯器乐背景音`；
+   - **第 2 级（`Mel-Band RoFormer Karaoke`）**：再把 `全人声` 精准拆分为 `纯净主唱 (Lead)` + `和声伴唱 (Backing Vocals)`；
+   - **可选第 2.5 级（`De-Reverb less_aggressive`）**：遇到现场版或大混响老歌时，剥离主唱自带混响尾音后再送入 RVC，减少尾音发糊。
+2. **三种和声处理策略（支持纯 CPU 快速重混一键切换）**：
+   - **方案 A（推荐）**：只对纯净主唱做 RVC 变声，将分离出的原和声柔和压低（默认 `-4 dB`，配合 `140 Hz` 高通与 `3 kHz` 微微让位）后混入，兼顾主唱干净与副歌饱满；
+   - **方案 B（纯净独唱）**：彻底去除和声轨，只输出 `RVC 主唱 + 纯器乐背景音`；
+   - **方案 C（全轨同声线）**：和声轨也单独过一遍 RVC 变声（提高 `protect=0.45`）后压低混入。
+3. **入模前防削波与温柔预处理**：原曲先做 `-1.5 dB` 预衰减再分离；主唱入模前执行 `highpass=f=75,agate=threshold=0.0063:ratio=2.5:attack=15:release=250`（保留自然呼吸）。
+4. **8 GB 显存安全滑窗 + 显存分段释放**：三轨分离每阶段结束自动清空 CUDA 缓存；RVC 在 ≤8 GB 显卡上自动使用 `x_pad=1, x_query=4, x_center=20, x_max=22` 安全窗（峰值显存几乎减半、音质无损），遭遇 OOM 时自动降窗至 `14s` 重试。
+5. **纯净直混与严格单文件输出**：主唱经过轻量齿音柔化 EQ（`3.5k -1.0 dB / 5.5k -1.8 dB / 8k -1.2 dB`）与 `loudnorm(I=-16, TP=-1.5, LRA=11)` 后直接与伴奏（及可选和声）母带混音。每首歌在 `outputs/songs/` 中**只输出唯一一条 `<歌名>.mp3`**，所有中间分轨隔离在 `_cache_stems/` 并支持网页端一键删除释放空间。

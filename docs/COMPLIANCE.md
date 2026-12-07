@@ -34,7 +34,8 @@
 | 外部组件 | 用途 | 开源协议 |
 | --- | --- | --- |
 | [Applio](https://github.com/IAHispano/Applio) / RVC | RVC 训练与推理引擎、Gradio 环境 | MIT License |
-| [Demucs](https://github.com/facebookresearch/demucs) | 本地人声与伴奏分离 (`htdemucs`) | MIT License |
+| [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (`BS-RoFormer` / `Mel-Band RoFormer Karaoke` / `De-Reverb`) | 三轨人声分层（主唱 + 和声伴唱 + 背景音）与去混响 | MIT License |
+| [Demucs](https://github.com/facebookresearch/demucs) | 本地两轨人声与伴奏分离 (`htdemucs`) | MIT License |
 | [Fun-CosyVoice3-0.5B](https://github.com/FunAudioLLM/CosyVoice) | 零样本中文/多语种语音合成与 CAM++ 声纹质检 | Apache-2.0 License |
 | [FFmpeg](https://ffmpeg.org/) | 音频滤波、重采样、母带混音与无损 ID3 标签写入 | LGPL / GPL（用户本地独立提供） |
 | SVC 零样本翻唱引擎（如 Seed-VC 等） | 文档中介绍的训练语料扩充步骤 | 详见对应项目各自协议 |
